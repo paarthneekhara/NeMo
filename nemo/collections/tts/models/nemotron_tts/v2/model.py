@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import os
 import random
 from dataclasses import dataclass
@@ -98,6 +99,7 @@ class ProcessBatchOutput:
     context_audio_codes: torch.Tensor
     context_audio_codes_lens: torch.Tensor
     selected_training_mode: Optional[str]
+    sampled_phoneme_delay_mean: Optional[float] = None
 
 
 class NemotronTTSModel(NemotronTTSBase):
@@ -130,6 +132,36 @@ class NemotronTTSModel(NemotronTTSBase):
 
         self.label_smoothing = cfg.get('label_smoothing', 0.1)
         self.cross_entropy_loss = nn.CrossEntropyLoss(reduction='none', label_smoothing=self.label_smoothing)
+
+        # Variable streaming delay configuration (keeps phoneme->audio gap fixed while varying text lookahead)
+        variable_delay_cfg = cfg.get('variable_delay', None)
+        self.variable_delay_enabled = bool(variable_delay_cfg.get('enabled', False)) if variable_delay_cfg else False
+        if self.variable_delay_enabled:
+            default_min_delay = self.training_modes[0].streaming_phonemes_delay
+            self.variable_delay_min = int(variable_delay_cfg.get('min_delay', default_min_delay))
+            self.variable_delay_max = int(variable_delay_cfg.get('max_delay', 64))
+            self.variable_delay_min_prob = float(variable_delay_cfg.get('min_delay_prob', 0.35))
+            self.variable_delay_full_prob = float(variable_delay_cfg.get('full_text_prob', 0.35))
+            self.variable_delay_single_turn_only = bool(variable_delay_cfg.get('single_turn_only', True))
+            if self.variable_delay_min < 0 or self.variable_delay_max < self.variable_delay_min:
+                raise ValueError(
+                    f"Invalid variable_delay bounds: min_delay={self.variable_delay_min}, "
+                    f"max_delay={self.variable_delay_max}"
+                )
+            if (
+                self.variable_delay_min_prob < 0.0
+                or self.variable_delay_full_prob < 0.0
+                or self.variable_delay_min_prob + self.variable_delay_full_prob > 1.0 + 1e-9
+            ):
+                raise ValueError(
+                    f"Invalid variable_delay mixture probabilities: min_delay_prob={self.variable_delay_min_prob}, "
+                    f"full_text_prob={self.variable_delay_full_prob}"
+                )
+            logging.info(
+                f"Variable delay enabled: min={self.variable_delay_min}, max={self.variable_delay_max}, "
+                f"min_prob={self.variable_delay_min_prob}, full_prob={self.variable_delay_full_prob}, "
+                f"single_turn_only={self.variable_delay_single_turn_only}"
+            )
 
         if 'feature_masking' in cfg:
             self.feature_masking = safe_instantiate(cfg.feature_masking)
@@ -929,6 +961,76 @@ class NemotronTTSModel(NemotronTTSBase):
 
         return codes, aligned_loss_mask
 
+    def _compute_actual_text_lengths(self, text: torch.Tensor, text_lens: torch.Tensor) -> torch.Tensor:
+        """Return actual utterance text token length (inclusive of EOS) per batch item.
+
+        In multi-turn datasets (``use_multiturn_dataset=True``), ``text`` is placed on the
+        audio frame grid and padded with ``self.pad_id`` out to ``total_audio_frames``, so
+        ``text_lens`` reflects audio frames rather than the number of active text tokens.
+        """
+        if not self.cfg.get("use_multiturn_dataset", False):
+            return text_lens.clone()
+
+        batch_size = text.size(0)
+        device = text.device
+        actual_lens = torch.empty(batch_size, dtype=torch.long, device=device)
+        for i in range(batch_size):
+            seq_len = int(text_lens[i].item())
+            row = text[i, :seq_len]
+            eos_positions = (row == self.eos_id).nonzero(as_tuple=False)
+            if eos_positions.numel() > 0:
+                actual_lens[i] = int(eos_positions[0].item()) + 1
+            else:
+                actual_lens[i] = int((row != self.pad_id).sum().item())
+        return actual_lens
+
+    def _sample_variable_delays(
+        self,
+        text: torch.Tensor,
+        text_lens: torch.Tensor,
+        base_phoneme_delay: int,
+        base_speech_delay: int,
+        task: Optional[List[str]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample per-sample onset delays while keeping ``audio_delay - phoneme_delay`` fixed.
+
+        For eligible samples (single-turn ``tts`` cuts when ``single_turn_only=True``),
+        samples ``d`` from a mixture of:
+          - fixed ``min_delay`` (``min_delay_prob``) to protect low-latency streaming,
+          - full-utterance ``min(L_text, max_delay)`` (``full_text_prob``) for full-context prosody,
+          - log-uniform over ``[min_delay + 1, min(L_text, max_delay)]`` (remaining mass).
+        Always clamps ``d <= min(L_text, max_delay)`` to avoid dead zero steps after text EOS.
+        """
+        batch_size = text.size(0)
+        device = text.device
+        audio_gap = max(0, base_speech_delay - base_phoneme_delay)
+        actual_text_lens = self._compute_actual_text_lengths(text, text_lens)
+
+        d_phoneme = torch.full((batch_size,), base_phoneme_delay, dtype=torch.long, device=device)
+        for i in range(batch_size):
+            if self.variable_delay_single_turn_only and task is not None and str(task[i]).lower() != "tts":
+                continue
+
+            text_len_i = int(actual_text_lens[i].item())
+            d_cap = min(text_len_i, self.variable_delay_max)
+            if d_cap <= self.variable_delay_min:
+                d_i = max(0, d_cap)
+            else:
+                u = random.random()
+                if u < self.variable_delay_min_prob:
+                    d_i = self.variable_delay_min
+                elif u < self.variable_delay_min_prob + self.variable_delay_full_prob:
+                    d_i = d_cap
+                else:
+                    low = math.log(self.variable_delay_min + 1)
+                    high = math.log(d_cap + 1)
+                    d_i = int(math.exp(random.uniform(low, high)))
+                    d_i = max(self.variable_delay_min + 1, min(d_cap, d_i))
+            d_phoneme[i] = d_i
+
+        d_audio = d_phoneme + audio_gap
+        return d_phoneme, d_audio
+
     def process_batch(
         self,
         text: torch.Tensor,
@@ -1021,21 +1123,6 @@ class NemotronTTSModel(NemotronTTSBase):
             )
         )
 
-        # 2. Compute delays for each channel based on mode
-        # Text channel delay: always context_lens
-        text_delay = context_lens.clone()
-
-        # Phoneme channel delay: context_lens + phoneme_delay (both modes)
-        phoneme_delay = context_lens + current_streaming_phonemes_delay
-
-        # Audio channel delay depends on mode
-        if current_text_input_mode == 'full':
-            # Full mode: context_lens + text_lens + speech_delay
-            audio_delay = context_lens + text_lens + current_streaming_speech_delay
-        else:
-            # Streaming mode: context_lens + speech_delay
-            audio_delay = context_lens + current_streaming_speech_delay
-
         speech_eos_mask = None
         if self.cfg.get("use_multiturn_dataset", False):
             speech_eos_mask = text == self.interruption_token_id  # (B, T)
@@ -1043,6 +1130,34 @@ class NemotronTTSModel(NemotronTTSBase):
             if not task or "interruption" not in str(task[0]):
                 text[speech_eos_mask] = self.tokenizer.pad  # Clean up the text channel
             # else: # ToDo: move self.interruption_token_id forward by  audio_delay so that soon it saw the interruption token it is forced to stop instead of await audio_delay tokens
+
+        # 2. Compute delays for each channel based on mode
+        # Text channel delay: always context_lens
+        text_delay = context_lens.clone()
+
+        sampled_phoneme_delay_mean = None
+        if mode == 'train' and self.variable_delay_enabled and current_text_input_mode == 'streaming':
+            d_phoneme, d_audio = self._sample_variable_delays(
+                text=text,
+                text_lens=text_lens,
+                base_phoneme_delay=current_streaming_phonemes_delay,
+                base_speech_delay=current_streaming_speech_delay,
+                task=task,
+            )
+            phoneme_delay = context_lens + d_phoneme
+            audio_delay = context_lens + d_audio
+            sampled_phoneme_delay_mean = float(d_phoneme.float().mean().item())
+        else:
+            # Phoneme channel delay: context_lens + phoneme_delay (both modes)
+            phoneme_delay = context_lens + current_streaming_phonemes_delay
+
+            # Audio channel delay depends on mode
+            if current_text_input_mode == 'full':
+                # Full mode: context_lens + text_lens + speech_delay
+                audio_delay = context_lens + text_lens + current_streaming_speech_delay
+            else:
+                # Streaming mode: context_lens + speech_delay
+                audio_delay = context_lens + current_streaming_speech_delay
 
         # 3. Prepare text channel embeddings
         text_channel_embedding, text_channel_lens = self.prepare_text_channel_embeddings(
@@ -1343,6 +1458,7 @@ class NemotronTTSModel(NemotronTTSBase):
             context_audio_codes=context_audio_codes_processed,
             context_audio_codes_lens=context_audio_codes_lens_processed,
             selected_training_mode=selected_training_mode.name if selected_training_mode is not None else None,
+            sampled_phoneme_delay_mean=sampled_phoneme_delay_mean,
         )
 
     def training_step(self, batch, batch_idx):
@@ -1590,6 +1706,8 @@ class NemotronTTSModel(NemotronTTSBase):
             # Convert mode name to an index for logging
             mode_idx = self.mode_name_to_mode[batch_output.selected_training_mode].mode_idx
             self.log('train/training_mode_idx', float(mode_idx), on_step=True)
+        if batch_output.sampled_phoneme_delay_mean is not None:
+            self.log('train/variable_delay_mean', batch_output.sampled_phoneme_delay_mean, on_step=True)
 
         # Log batch info
         batch_size, text_token_max_len = batch["text"].shape

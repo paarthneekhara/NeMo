@@ -110,6 +110,7 @@ class StreamingConfig:
     phoneme_input_type: str
     phoneme_sampling_method: str
     dummy_context_embedding_unconditional: Optional[torch.Tensor]
+    trigger_on_text_finished: bool = False
 
 
 @dataclass
@@ -160,6 +161,7 @@ class StreamingState:
     gt_audio_embeddings: Optional[torch.Tensor] = None  # (B, T', E) pre-computed GT audio embeddings
     gt_audio_lens: Optional[torch.Tensor] = None  # (B,) lengths after stacking
     acoustic_codes_predictor_cache: Optional[List] = None
+    phoneme_started_at_step: Optional[torch.Tensor] = None  # (B,) turn_text_tokens_seen when phoneme stream started (-1 if not started)
 
 
 @dataclass
@@ -1499,6 +1501,7 @@ class NemotronTTSBase(ModelPT):
         context_text_tokens: Optional[torch.Tensor] = None,
         context_text_tokens_lens: Optional[torch.Tensor] = None,
         inference_mode: Optional[str] = None,
+        streaming_delay: Optional[int] = None,
         use_cfg: bool = False,
         cfg_scale: float = 1.0,
         temperature: float = 0.7,
@@ -1573,6 +1576,23 @@ class NemotronTTSBase(ModelPT):
                 raise ValueError(f"Unknown inference mode '{mode_name}'. Available modes: {available_modes}")
 
             selected_training_mode = self.mode_name_to_mode[mode_name]
+            variable_delay_cfg = self.cfg.get('variable_delay', None)
+            variable_delay_enabled = bool(variable_delay_cfg.get('enabled', False)) if variable_delay_cfg else False
+            trigger_on_text_finished = variable_delay_enabled
+            if streaming_delay is not None:
+                if streaming_delay < 0:
+                    raise ValueError(f"streaming_delay must be >= 0, got {streaming_delay}")
+                audio_gap = max(
+                    0,
+                    selected_training_mode.streaming_speech_delay - selected_training_mode.streaming_phonemes_delay,
+                )
+                selected_training_mode = TrainingMode(
+                    mode_idx=selected_training_mode.mode_idx,
+                    text_input_mode=selected_training_mode.text_input_mode,
+                    streaming_phonemes_delay=int(streaming_delay),
+                    streaming_speech_delay=int(streaming_delay) + audio_gap,
+                )
+                trigger_on_text_finished = True
 
             # Prepare context embedding using shared helper
             context_embedding, context_lens, context_audio_codes, context_audio_codes_lens = (
@@ -1662,6 +1682,7 @@ class NemotronTTSBase(ModelPT):
                 phoneme_input_type=phoneme_input_type,
                 phoneme_sampling_method=phoneme_sampling_method,
                 dummy_context_embedding_unconditional=dummy_context_embedding_unconditional,
+                trigger_on_text_finished=trigger_on_text_finished,
             )
 
             state = StreamingState(
@@ -1695,6 +1716,7 @@ class NemotronTTSBase(ModelPT):
                 gt_phoneme_lens=gt_phoneme_lens,
                 gt_audio_embeddings=gt_audio_embeddings,
                 gt_audio_lens=gt_audio_lens_state,
+                phoneme_started_at_step=torch.full((batch_size,), -1, dtype=torch.long, device=device),
             )
 
             state.acoustic_codes_predictor_cache = self.acoustic_codes_predictor.make_cache(
@@ -1894,11 +1916,35 @@ class NemotronTTSBase(ModelPT):
         needs_text = (~needs_context) & (~state.text_finished)
 
         turn_text_tokens_seen = getattr(state, "turn_text_tokens_seen", state.text_tokens_seen)
-        needs_phoneme = (
-            (~needs_context) & (turn_text_tokens_seen >= streaming_phonemes_delay) & (~state.phoneme_stream_ended)
-        )
-
-        needs_audio = (~needs_context) & (turn_text_tokens_seen >= streaming_speech_delay) & (~state.finished)
+        if state.config.trigger_on_text_finished:
+            if state.phoneme_started_at_step is None:
+                state.phoneme_started_at_step = torch.full((batch_size,), -1, dtype=torch.long, device=device)
+            # Reset latch on multi-turn boundary where turn_text_tokens_seen was zeroed.
+            state.phoneme_started_at_step = torch.where(
+                turn_text_tokens_seen == 0,
+                torch.full_like(state.phoneme_started_at_step, -1),
+                state.phoneme_started_at_step,
+            )
+            phoneme_ready = (turn_text_tokens_seen >= streaming_phonemes_delay) | state.text_finished
+            needs_phoneme = (~needs_context) & phoneme_ready & (~state.phoneme_stream_ended)
+            just_started_phoneme = needs_phoneme & (state.phoneme_started_at_step < 0)
+            if just_started_phoneme.any():
+                state.phoneme_started_at_step = torch.where(
+                    just_started_phoneme, turn_text_tokens_seen, state.phoneme_started_at_step
+                )
+            audio_gap = max(0, streaming_speech_delay - streaming_phonemes_delay)
+            if self.phoneme_tokenizer is not None:
+                audio_ready = (state.phoneme_started_at_step >= 0) & (
+                    (turn_text_tokens_seen - state.phoneme_started_at_step) >= audio_gap
+                )
+            else:
+                audio_ready = (turn_text_tokens_seen >= streaming_speech_delay) | state.text_finished
+            needs_audio = (~needs_context) & audio_ready & (~state.finished)
+        else:
+            needs_phoneme = (
+                (~needs_context) & (turn_text_tokens_seen >= streaming_phonemes_delay) & (~state.phoneme_stream_ended)
+            )
+            needs_audio = (~needs_context) & (turn_text_tokens_seen >= streaming_speech_delay) & (~state.finished)
 
         next_input = torch.zeros(batch_size, 1, self.cfg.embedding_dim, device=device)
 
@@ -2371,6 +2417,7 @@ class NemotronTTSBase(ModelPT):
         force_dropout_text: bool = False,
         use_teacher_forced: bool = False,
         use_inference_mode: bool = True,
+        streaming_delay: Optional[int] = None,
         **kwargs,
     ) -> InferBatchOutput:
         """
@@ -2498,6 +2545,7 @@ class NemotronTTSBase(ModelPT):
                 context_audio_codes_lens=context_audio_codes_lens,
                 context_text_tokens=context_text_tokens,
                 context_text_tokens_lens=context_text_tokens_lens,
+                streaming_delay=streaming_delay,
                 use_cfg=use_cfg,
                 cfg_scale=cfg_scale,
                 temperature=temperature,

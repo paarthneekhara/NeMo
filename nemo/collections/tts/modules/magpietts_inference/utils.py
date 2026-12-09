@@ -1424,6 +1424,15 @@ def _add_easy_magpie_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help='Path to a torch-saved context audio embedding table used by configured evaluation datasets',
     )
+    group.add_argument(
+        '--streaming_delay',
+        type=int,
+        default=None,
+        help=(
+            'Optional streaming onset delay override (in text tokens) for v2 variable-delay models. '
+            'Preserves the fixed phoneme-to-audio delay gap and triggers early once text EOS arrives.'
+        ),
+    )
 
 
 def _build_inference_params_from_args(param_cls: type, args):
@@ -1471,6 +1480,7 @@ def _build_easy_magpie_config(args, model_type: str = 'v1') -> EasyMagpieInferen
         phoneme_sampling_method=args.phoneme_sampling_method,
         dropout_text_input=args.dropout_text_input,
         precomputed_context_audio_embeddings_path=args.precomputed_context_audio_embeddings_path,
+        streaming_delay=args.streaming_delay,
         default_tokenizer_name=args.tokenizer_name,
     )
     if cfg_cls is EasyMagpieMultiturnUserAudioInferenceConfig:

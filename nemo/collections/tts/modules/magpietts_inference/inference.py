@@ -159,6 +159,7 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
     phoneme_sampling_method: str = "argmax"
     dropout_text_input: bool = False
     precomputed_context_audio_embeddings_path: Optional[str] = None
+    streaming_delay: Optional[int] = None
 
     def build_identifier(self) -> str:
         parts = [
@@ -168,6 +169,8 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
             f"LT_{self.use_local_transformer}",
             f"Phoneme_{self.phoneme_input_type}_{self.phoneme_sampling_method}",
         ]
+        if self.streaming_delay is not None:
+            parts.append(f"Delay_{self.streaming_delay}")
         return "_".join(parts)
 
 
@@ -1033,6 +1036,7 @@ class EasyMagpieInferenceRunner(BaseInferenceRunner):
                 phoneme_input_type=self.config.phoneme_input_type,
                 phoneme_sampling_method=phoneme_sampling_method,
                 force_dropout_text=self.config.dropout_text_input,
+                streaming_delay=self.config.streaming_delay,
             )
             predicted_audio = output.predicted_audio
             predicted_audio_lens = output.predicted_audio_lens
