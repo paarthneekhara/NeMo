@@ -1430,7 +1430,16 @@ def _add_easy_magpie_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             'Optional streaming onset delay override (in text tokens) for v2 variable-delay models. '
-            'Preserves the fixed phoneme-to-audio delay gap and triggers early once text EOS arrives.'
+            'For single-turn inference, triggers early once text EOS arrives; for multi-turn, sets the per-turn warmup.'
+        ),
+    )
+    group.add_argument(
+        '--streaming_audio_gap',
+        type=int,
+        default=None,
+        help=(
+            'Optional phoneme-to-audio delay gap override (audio_delay - phoneme_delay, in steps) '
+            'for v2 variable-delay models.'
         ),
     )
 
@@ -1481,6 +1490,7 @@ def _build_easy_magpie_config(args, model_type: str = 'v1') -> EasyMagpieInferen
         dropout_text_input=args.dropout_text_input,
         precomputed_context_audio_embeddings_path=args.precomputed_context_audio_embeddings_path,
         streaming_delay=args.streaming_delay,
+        streaming_audio_gap=args.streaming_audio_gap,
         default_tokenizer_name=args.tokenizer_name,
     )
     if cfg_cls is EasyMagpieMultiturnUserAudioInferenceConfig:

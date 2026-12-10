@@ -100,6 +100,7 @@ class ProcessBatchOutput:
     context_audio_codes_lens: torch.Tensor
     selected_training_mode: Optional[str]
     sampled_phoneme_delay_mean: Optional[float] = None
+    sampled_audio_gap_mean: Optional[float] = None
 
 
 class NemotronTTSModel(NemotronTTSBase):
@@ -133,20 +134,56 @@ class NemotronTTSModel(NemotronTTSBase):
         self.label_smoothing = cfg.get('label_smoothing', 0.1)
         self.cross_entropy_loss = nn.CrossEntropyLoss(reduction='none', label_smoothing=self.label_smoothing)
 
-        # Variable streaming delay configuration (keeps phoneme->audio gap fixed while varying text lookahead)
+        # Variable streaming delay configuration (supports variable text lookahead,
+        # variable phoneme->audio gap, and optional capped multi-turn delay sampling).
         variable_delay_cfg = cfg.get('variable_delay', None)
         self.variable_delay_enabled = bool(variable_delay_cfg.get('enabled', False)) if variable_delay_cfg else False
         if self.variable_delay_enabled:
             default_min_delay = self.training_modes[0].streaming_phonemes_delay
+            default_audio_gap = max(
+                0,
+                self.training_modes[0].streaming_speech_delay - self.training_modes[0].streaming_phonemes_delay,
+            )
             self.variable_delay_min = int(variable_delay_cfg.get('min_delay', default_min_delay))
             self.variable_delay_max = int(variable_delay_cfg.get('max_delay', 64))
             self.variable_delay_min_prob = float(variable_delay_cfg.get('min_delay_prob', 0.35))
             self.variable_delay_full_prob = float(variable_delay_cfg.get('full_text_prob', 0.35))
+            self.variable_delay_min_audio_gap = int(variable_delay_cfg.get('min_audio_gap', default_audio_gap))
+            self.variable_delay_max_audio_gap = int(variable_delay_cfg.get('max_audio_gap', default_audio_gap))
             self.variable_delay_single_turn_only = bool(variable_delay_cfg.get('single_turn_only', True))
+            self.variable_delay_multiturn_min = int(
+                variable_delay_cfg.get('multiturn_min_delay', self.variable_delay_min)
+            )
+            self.variable_delay_multiturn_max = int(
+                variable_delay_cfg.get('multiturn_max_delay', max(self.variable_delay_multiturn_min, 8))
+            )
+            self.variable_delay_multiturn_min_prob = float(
+                variable_delay_cfg.get('multiturn_min_delay_prob', self.variable_delay_min_prob)
+            )
             if self.variable_delay_min < 0 or self.variable_delay_max < self.variable_delay_min:
                 raise ValueError(
                     f"Invalid variable_delay bounds: min_delay={self.variable_delay_min}, "
                     f"max_delay={self.variable_delay_max}"
+                )
+            if (
+                self.variable_delay_min_audio_gap < 0
+                or self.variable_delay_max_audio_gap < self.variable_delay_min_audio_gap
+            ):
+                raise ValueError(
+                    f"Invalid variable_delay audio gap bounds: min_audio_gap={self.variable_delay_min_audio_gap}, "
+                    f"max_audio_gap={self.variable_delay_max_audio_gap}"
+                )
+            if (
+                self.variable_delay_multiturn_min < 0
+                or self.variable_delay_multiturn_max < self.variable_delay_multiturn_min
+            ):
+                raise ValueError(
+                    f"Invalid variable_delay multiturn bounds: multiturn_min_delay={self.variable_delay_multiturn_min}, "
+                    f"multiturn_max_delay={self.variable_delay_multiturn_max}"
+                )
+            if not (0.0 <= self.variable_delay_multiturn_min_prob <= 1.0):
+                raise ValueError(
+                    f"Invalid multiturn_min_delay_prob={self.variable_delay_multiturn_min_prob} (expected [0, 1])"
                 )
             if (
                 self.variable_delay_min_prob < 0.0
@@ -160,7 +197,10 @@ class NemotronTTSModel(NemotronTTSBase):
             logging.info(
                 f"Variable delay enabled: min={self.variable_delay_min}, max={self.variable_delay_max}, "
                 f"min_prob={self.variable_delay_min_prob}, full_prob={self.variable_delay_full_prob}, "
-                f"single_turn_only={self.variable_delay_single_turn_only}"
+                f"audio_gap=[{self.variable_delay_min_audio_gap}, {self.variable_delay_max_audio_gap}], "
+                f"single_turn_only={self.variable_delay_single_turn_only}, "
+                f"multiturn=[{self.variable_delay_multiturn_min}, {self.variable_delay_multiturn_max}] "
+                f"(min_prob={self.variable_delay_multiturn_min_prob})"
             )
 
         if 'feature_masking' in cfg:
@@ -992,43 +1032,64 @@ class NemotronTTSModel(NemotronTTSBase):
         base_speech_delay: int,
         task: Optional[List[str]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Sample per-sample onset delays while keeping ``audio_delay - phoneme_delay`` fixed.
+        """Sample per-sample phoneme onset delays and phoneme-to-audio gaps.
 
-        For eligible samples (single-turn ``tts`` cuts when ``single_turn_only=True``),
-        samples ``d`` from a mixture of:
+        For single-turn (``tts``) samples, samples ``d_phoneme`` from a mixture of:
           - fixed ``min_delay`` (``min_delay_prob``) to protect low-latency streaming,
           - full-utterance ``min(L_text, max_delay)`` (``full_text_prob``) for full-context prosody,
-          - log-uniform over ``[min_delay + 1, min(L_text, max_delay)]`` (remaining mass).
-        Always clamps ``d <= min(L_text, max_delay)`` to avoid dead zero steps after text EOS.
+          - log-uniform over ``[min_delay + 1, min(L_text, max_delay)]`` (remaining mass),
+        always clamping ``d_phoneme <= min(L_text, max_delay)`` to avoid dead zero steps after text EOS.
+
+        For multi-turn samples (``task[i] != "tts"``):
+          - if ``single_turn_only=True``, preserves ``(base_phoneme_delay, base_speech_delay)``;
+          - if ``single_turn_only=False``, samples ``d_phoneme`` within the capped range
+            ``[multiturn_min_delay, multiturn_max_delay]`` (anchoring ``multiturn_min_delay`` with
+            ``multiturn_min_delay_prob`` and sampling uniformly over the rest) without ``full_text_prob``,
+            so global channel shifts stay safely within conversational turn spacing.
+
+        For all variable-delay-eligible samples, samples ``audio_gap`` uniformly from
+        ``[min_audio_gap, max_audio_gap]`` and sets ``d_audio = d_phoneme + audio_gap``.
         """
         batch_size = text.size(0)
         device = text.device
-        audio_gap = max(0, base_speech_delay - base_phoneme_delay)
+        base_audio_gap = max(0, base_speech_delay - base_phoneme_delay)
         actual_text_lens = self._compute_actual_text_lengths(text, text_lens)
 
         d_phoneme = torch.full((batch_size,), base_phoneme_delay, dtype=torch.long, device=device)
+        d_audio_gap = torch.full((batch_size,), base_audio_gap, dtype=torch.long, device=device)
         for i in range(batch_size):
-            if self.variable_delay_single_turn_only and task is not None and str(task[i]).lower() != "tts":
-                continue
-
-            text_len_i = int(actual_text_lens[i].item())
-            d_cap = min(text_len_i, self.variable_delay_max)
-            if d_cap <= self.variable_delay_min:
-                d_i = max(0, d_cap)
-            else:
-                u = random.random()
-                if u < self.variable_delay_min_prob:
-                    d_i = self.variable_delay_min
-                elif u < self.variable_delay_min_prob + self.variable_delay_full_prob:
-                    d_i = d_cap
+            is_multiturn = task is not None and str(task[i]).lower() != "tts"
+            if is_multiturn:
+                if self.variable_delay_single_turn_only:
+                    continue
+                if self.variable_delay_multiturn_max <= self.variable_delay_multiturn_min:
+                    d_i = self.variable_delay_multiturn_min
+                elif random.random() < self.variable_delay_multiturn_min_prob:
+                    d_i = self.variable_delay_multiturn_min
                 else:
-                    low = math.log(self.variable_delay_min + 1)
-                    high = math.log(d_cap + 1)
-                    d_i = int(math.exp(random.uniform(low, high)))
-                    d_i = max(self.variable_delay_min + 1, min(d_cap, d_i))
-            d_phoneme[i] = d_i
+                    d_i = random.randint(self.variable_delay_multiturn_min + 1, self.variable_delay_multiturn_max)
+            else:
+                text_len_i = int(actual_text_lens[i].item())
+                d_cap = min(text_len_i, self.variable_delay_max)
+                if d_cap <= self.variable_delay_min:
+                    d_i = max(0, d_cap)
+                else:
+                    u = random.random()
+                    if u < self.variable_delay_min_prob:
+                        d_i = self.variable_delay_min
+                    elif u < self.variable_delay_min_prob + self.variable_delay_full_prob:
+                        d_i = d_cap
+                    else:
+                        low = math.log(self.variable_delay_min + 1)
+                        high = math.log(d_cap + 1)
+                        d_i = int(math.exp(random.uniform(low, high)))
+                        d_i = max(self.variable_delay_min + 1, min(d_cap, d_i))
 
-        d_audio = d_phoneme + audio_gap
+            gap_i = random.randint(self.variable_delay_min_audio_gap, self.variable_delay_max_audio_gap)
+            d_phoneme[i] = d_i
+            d_audio_gap[i] = gap_i
+
+        d_audio = d_phoneme + d_audio_gap
         return d_phoneme, d_audio
 
     def process_batch(
@@ -1136,6 +1197,7 @@ class NemotronTTSModel(NemotronTTSBase):
         text_delay = context_lens.clone()
 
         sampled_phoneme_delay_mean = None
+        sampled_audio_gap_mean = None
         if mode == 'train' and self.variable_delay_enabled and current_text_input_mode == 'streaming':
             d_phoneme, d_audio = self._sample_variable_delays(
                 text=text,
@@ -1147,6 +1209,7 @@ class NemotronTTSModel(NemotronTTSBase):
             phoneme_delay = context_lens + d_phoneme
             audio_delay = context_lens + d_audio
             sampled_phoneme_delay_mean = float(d_phoneme.float().mean().item())
+            sampled_audio_gap_mean = float((d_audio - d_phoneme).float().mean().item())
         else:
             # Phoneme channel delay: context_lens + phoneme_delay (both modes)
             phoneme_delay = context_lens + current_streaming_phonemes_delay
@@ -1459,6 +1522,7 @@ class NemotronTTSModel(NemotronTTSBase):
             context_audio_codes_lens=context_audio_codes_lens_processed,
             selected_training_mode=selected_training_mode.name if selected_training_mode is not None else None,
             sampled_phoneme_delay_mean=sampled_phoneme_delay_mean,
+            sampled_audio_gap_mean=sampled_audio_gap_mean,
         )
 
     def training_step(self, batch, batch_idx):
@@ -1708,6 +1772,8 @@ class NemotronTTSModel(NemotronTTSBase):
             self.log('train/training_mode_idx', float(mode_idx), on_step=True)
         if batch_output.sampled_phoneme_delay_mean is not None:
             self.log('train/variable_delay_mean', batch_output.sampled_phoneme_delay_mean, on_step=True)
+        if batch_output.sampled_audio_gap_mean is not None:
+            self.log('train/variable_audio_gap_mean', batch_output.sampled_audio_gap_mean, on_step=True)
 
         # Log batch info
         batch_size, text_token_max_len = batch["text"].shape

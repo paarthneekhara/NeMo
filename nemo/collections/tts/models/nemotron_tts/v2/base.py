@@ -1502,6 +1502,8 @@ class NemotronTTSBase(ModelPT):
         context_text_tokens_lens: Optional[torch.Tensor] = None,
         inference_mode: Optional[str] = None,
         streaming_delay: Optional[int] = None,
+        streaming_audio_gap: Optional[int] = None,
+        trigger_on_text_finished: Optional[bool] = None,
         use_cfg: bool = False,
         cfg_scale: float = 1.0,
         temperature: float = 0.7,
@@ -1578,21 +1580,36 @@ class NemotronTTSBase(ModelPT):
             selected_training_mode = self.mode_name_to_mode[mode_name]
             variable_delay_cfg = self.cfg.get('variable_delay', None)
             variable_delay_enabled = bool(variable_delay_cfg.get('enabled', False)) if variable_delay_cfg else False
-            trigger_on_text_finished = variable_delay_enabled
-            if streaming_delay is not None:
-                if streaming_delay < 0:
+            resolved_trigger_on_text_finished = (
+                variable_delay_enabled if trigger_on_text_finished is None else bool(trigger_on_text_finished)
+            )
+            if streaming_delay is not None or streaming_audio_gap is not None:
+                if streaming_delay is not None and streaming_delay < 0:
                     raise ValueError(f"streaming_delay must be >= 0, got {streaming_delay}")
-                audio_gap = max(
-                    0,
-                    selected_training_mode.streaming_speech_delay - selected_training_mode.streaming_phonemes_delay,
+                if streaming_audio_gap is not None and streaming_audio_gap < 0:
+                    raise ValueError(f"streaming_audio_gap must be >= 0, got {streaming_audio_gap}")
+                d_phoneme = (
+                    int(streaming_delay)
+                    if streaming_delay is not None
+                    else selected_training_mode.streaming_phonemes_delay
+                )
+                audio_gap = (
+                    int(streaming_audio_gap)
+                    if streaming_audio_gap is not None
+                    else max(
+                        0,
+                        selected_training_mode.streaming_speech_delay
+                        - selected_training_mode.streaming_phonemes_delay,
+                    )
                 )
                 selected_training_mode = TrainingMode(
                     mode_idx=selected_training_mode.mode_idx,
                     text_input_mode=selected_training_mode.text_input_mode,
-                    streaming_phonemes_delay=int(streaming_delay),
-                    streaming_speech_delay=int(streaming_delay) + audio_gap,
+                    streaming_phonemes_delay=d_phoneme,
+                    streaming_speech_delay=d_phoneme + audio_gap,
                 )
-                trigger_on_text_finished = True
+                if trigger_on_text_finished is None:
+                    resolved_trigger_on_text_finished = True
 
             # Prepare context embedding using shared helper
             context_embedding, context_lens, context_audio_codes, context_audio_codes_lens = (
@@ -1682,7 +1699,7 @@ class NemotronTTSBase(ModelPT):
                 phoneme_input_type=phoneme_input_type,
                 phoneme_sampling_method=phoneme_sampling_method,
                 dummy_context_embedding_unconditional=dummy_context_embedding_unconditional,
-                trigger_on_text_finished=trigger_on_text_finished,
+                trigger_on_text_finished=resolved_trigger_on_text_finished,
             )
 
             state = StreamingState(
@@ -2418,6 +2435,7 @@ class NemotronTTSBase(ModelPT):
         use_teacher_forced: bool = False,
         use_inference_mode: bool = True,
         streaming_delay: Optional[int] = None,
+        streaming_audio_gap: Optional[int] = None,
         **kwargs,
     ) -> InferBatchOutput:
         """
@@ -2546,6 +2564,7 @@ class NemotronTTSBase(ModelPT):
                 context_text_tokens=context_text_tokens,
                 context_text_tokens_lens=context_text_tokens_lens,
                 streaming_delay=streaming_delay,
+                streaming_audio_gap=streaming_audio_gap,
                 use_cfg=use_cfg,
                 cfg_scale=cfg_scale,
                 temperature=temperature,

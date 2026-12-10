@@ -28,6 +28,7 @@ EasyMagpieInferenceRunner handles the decoder-only EasyMagpieTTSInferenceModel
 from __future__ import annotations
 
 import abc
+import inspect
 import glob
 import json
 import os
@@ -160,6 +161,7 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
     dropout_text_input: bool = False
     precomputed_context_audio_embeddings_path: Optional[str] = None
     streaming_delay: Optional[int] = None
+    streaming_audio_gap: Optional[int] = None
 
     def build_identifier(self) -> str:
         parts = [
@@ -171,6 +173,8 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
         ]
         if self.streaming_delay is not None:
             parts.append(f"Delay_{self.streaming_delay}")
+        if self.streaming_audio_gap is not None:
+            parts.append(f"Gap_{self.streaming_audio_gap}")
         return "_".join(parts)
 
 
@@ -1037,6 +1041,7 @@ class EasyMagpieInferenceRunner(BaseInferenceRunner):
                 phoneme_sampling_method=phoneme_sampling_method,
                 force_dropout_text=self.config.dropout_text_input,
                 streaming_delay=self.config.streaming_delay,
+                streaming_audio_gap=self.config.streaming_audio_gap,
             )
             predicted_audio = output.predicted_audio
             predicted_audio_lens = output.predicted_audio_lens
@@ -1293,7 +1298,7 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                 ctx_toks[b, : len(ctx_text_ids)] = torch.tensor(ctx_text_ids, dtype=torch.long, device=device)
 
             params = self.config.model_inference_parameters
-            state = model.streaming_init(
+            streaming_init_kwargs = dict(
                 context_audio_codes=codes,
                 context_audio_codes_lens=codes_lens,
                 context_text_tokens=ctx_toks,
@@ -1307,6 +1312,14 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                 phoneme_sampling_method=self.config.phoneme_sampling_method,
                 use_inference_mode=True,
             )
+            init_params = inspect.signature(model.streaming_init).parameters
+            if "streaming_delay" in init_params:
+                streaming_init_kwargs["streaming_delay"] = self.config.streaming_delay
+            if "streaming_audio_gap" in init_params:
+                streaming_init_kwargs["streaming_audio_gap"] = self.config.streaming_audio_gap
+            if "trigger_on_text_finished" in init_params:
+                streaming_init_kwargs["trigger_on_text_finished"] = False
+            state = model.streaming_init(**streaming_init_kwargs)
 
             turn_frame_ranges = []
             turn_phoneme_outputs = []
