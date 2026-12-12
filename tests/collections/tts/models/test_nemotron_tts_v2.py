@@ -179,6 +179,77 @@ def test_unified_compact_output_forward_backward(shared_bpe):
     assert model.phoneme_final_proj.weight.grad.count_nonzero() > 0
 
 
+def test_frame_major_acoustic_codes_predictor_order_and_variable_delay():
+    model = _make_model(
+        False,
+        {
+            'frame_stacking_factor': 2,
+            'acoustic_codes_predictor_schedule': [1] * 16,
+            'acoustic_codes_predictor_order': 'frame_major',
+            'training_modes': [{'text_input_mode': 'streaming', 'streaming_phonemes_delay': 3, 'streaming_speech_delay': 5}],
+            'variable_delay': {
+                'enabled': True,
+                'min_delay': 1,
+                'max_delay': 8,
+                'min_delay_prob': 0.35,
+                'full_text_prob': 0.35,
+                'min_audio_gap': 0,
+                'max_audio_gap': 3,
+                'single_turn_only': False,
+                'multiturn_min_delay': 1,
+                'multiturn_max_delay': 4,
+            },
+        },
+    )
+    predictor = model.acoustic_codes_predictor
+    assert predictor.prediction_order == 'frame_major'
+    block_channels = [block.codebook_indices for block in predictor.blocks]
+    assert block_channels == [(0,), (2,), (4,), (6,), (8,), (10,), (12,), (14,), (1,), (3,), (5,), (7,), (9,), (11,), (13,), (15,)]
+
+    batch = _toy_batch(model)
+    model.train()
+    output = model.process_batch(**batch, mode='train')
+    assert torch.isfinite(output.loss) and output.loss.item() > 0
+    assert output.audio_codes_target.size(1) == 16
+    output.loss.backward()
+    assert all(
+        any(p.grad is not None and p.grad.count_nonzero() > 0 for p in block.parameters())
+        for block in predictor.blocks
+    )
+
+    model.eval()
+    hidden = torch.randn(2, 3, model.decoder.config.hidden_size)
+    sampled = predictor.predict_codes(hidden, temperature=0.0, topk=10)
+    assert sampled.shape == (2, 3, 16)
+    assert ((sampled >= 0) & (sampled < predictor.codebook_size) | (sampled == predictor.audio_eos_id)).all()
+
+    sampled_cfg = predictor.predict_codes(
+        torch.randn(4, 3, model.decoder.config.hidden_size), temperature=0.0, topk=10, use_cfg=True, cfg_scale=2.0
+    )
+    assert sampled_cfg.shape == (2, 3, 16)
+
+
+def test_frame_major_rejects_grouped_schedule_and_invalid_order():
+    with pytest.raises(AssertionError, match="all-ones"):
+        _make_model(
+            False,
+            {
+                'frame_stacking_factor': 2,
+                'acoustic_codes_predictor_schedule': [2] * 8,
+                'acoustic_codes_predictor_order': 'frame_major',
+            },
+        )
+    with pytest.raises(AssertionError, match="Unsupported"):
+        _make_model(
+            False,
+            {
+                'frame_stacking_factor': 2,
+                'acoustic_codes_predictor_schedule': [1] * 16,
+                'acoustic_codes_predictor_order': 'invalid_order',
+            },
+        )
+
+
 def _make_model(compute_auxiliary_codebook_loss, extra_overrides=None):
     _seed_everything()
     overrides = {

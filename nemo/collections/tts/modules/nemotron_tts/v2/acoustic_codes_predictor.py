@@ -25,6 +25,7 @@ from nemo.collections.tts.modules.nemotron_h_decoder import (
     NemotronHRMSNorm,
 )
 from nemo.collections.tts.parts.utils.helpers import get_mask_from_lengths
+from nemo.utils import logging
 
 
 _IGNORE_INDEX = -100
@@ -168,6 +169,8 @@ class AcousticCodesPredictor(torch.nn.Module):
         codebook_size: int,
         prediction_schedule,
         n_layers: int = 1,
+        prediction_order: str = "codebook_major",
+        frame_stacking_factor: int = 1,
     ):
         """Build the sequence of predictor blocks described by ``prediction_schedule``.
 
@@ -180,6 +183,10 @@ class AcousticCodesPredictor(torch.nn.Module):
             codebook_size: Number of codec tokens in each codebook.
             prediction_schedule: Number of codebooks predicted by each block.
             n_layers: Number of attention and feed-forward layer pairs in each block.
+            prediction_order: Channel ordering across predictor blocks. Either ``"codebook_major"``
+                (default) or ``"frame_major"`` (predicts all codebooks of each stacked frame before
+                moving to the next stacked frame; requires singleton blocks in ``prediction_schedule``).
+            frame_stacking_factor: Number of codec frames stacked per backbone step.
         """
         super().__init__()
         prediction_schedule = tuple(int(num_codes) for num_codes in prediction_schedule)
@@ -191,6 +198,21 @@ class AcousticCodesPredictor(torch.nn.Module):
             f"acoustic_codes_predictor_schedule predicts {sum(prediction_schedule)} codes, "
             f"expected {num_audio_codebooks}"
         )
+        assert prediction_order in {
+            "codebook_major",
+            "frame_major",
+        }, f"Unsupported acoustic_codes_predictor_order: {prediction_order}"
+        assert (
+            isinstance(frame_stacking_factor, int) and frame_stacking_factor > 0
+        ), f"frame_stacking_factor must be a positive integer, got {frame_stacking_factor}"
+        assert num_audio_codebooks % frame_stacking_factor == 0, (
+            f"num_audio_codebooks ({num_audio_codebooks}) must be divisible by "
+            f"frame_stacking_factor ({frame_stacking_factor})"
+        )
+        if prediction_order == "frame_major":
+            assert all(
+                num_codes == 1 for num_codes in prediction_schedule
+            ), "frame_major prediction order requires all-ones acoustic_codes_predictor_schedule"
 
         self.embed_codes = embed_codes
         self.num_audio_codebooks = num_audio_codebooks
@@ -199,20 +221,37 @@ class AcousticCodesPredictor(torch.nn.Module):
         self.codebook_size = codebook_size
         self.num_output_tokens = codebook_size + 1
         self.prediction_schedule = prediction_schedule
+        self.prediction_order = prediction_order
+
+        channel_order = tuple(range(num_audio_codebooks))
+        if prediction_order == "frame_major":
+            num_codebooks_per_frame = num_audio_codebooks // frame_stacking_factor
+            channel_order = tuple(
+                codebook * frame_stacking_factor + frame
+                for frame in range(frame_stacking_factor)
+                for codebook in range(num_codebooks_per_frame)
+            )
+        logging.info(
+            "AcousticCodesPredictor: prediction_order=%s, frame_stacking_factor=%d, schedule=%s, channel_order=%s",
+            prediction_order,
+            frame_stacking_factor,
+            prediction_schedule,
+            channel_order,
+        )
 
         blocks = []
-        first_code = 0
+        offset = 0
         for num_codes in prediction_schedule:
             blocks.append(
                 AcousticCodesPredictorBlock(
                     backbone_config=backbone_config,
-                    first_code=first_code,
+                    first_code=channel_order[offset],
                     num_codes=num_codes,
                     num_output_tokens=self.num_output_tokens,
                     n_layers=n_layers,
                 )
             )
-            first_code += num_codes
+            offset += num_codes
         self.blocks = torch.nn.ModuleList(blocks)
 
     def make_cache(self, batch_size: int, device, dtype) -> List[HybridMambaAttentionDynamicCache]:
